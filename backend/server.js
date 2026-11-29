@@ -206,15 +206,26 @@ async function transcribeAudio(audioFilePath) {
     const speech = await import('@google-cloud/speech');
     const client = new speech.SpeechClient();
 
-    const audioBytes = fs.readFileSync(audioFilePath).toString('base64');
-    const audio = { content: audioBytes };
-
-    // WebM/Opus (browser, 48 kHz) — omit sampleRateHertz entirely so Google
-    // reads the sample rate directly from the Opus header (always 48000 Hz).
+    // WebM/Opus (browser, 48 kHz) — omit sampleRateHertz so Google reads it
+    // from the Opus header. Read the exact channel count from the OpusHead
+    // packet so Google STT never mismatches the header value.
     // WAV/LINEAR16 (Android, 16 kHz) — must specify sampleRateHertz: 16000.
+    const audioBuffer = fs.readFileSync(audioFilePath);
+    const audio = { content: audioBuffer.toString('base64') };
+
+    let audioChannelCount = 2; // safe default for WebM/Opus
+    if (isWebm) {
+      const opusIdx = audioBuffer.indexOf(Buffer.from('OpusHead'));
+      audioChannelCount = opusIdx !== -1 && opusIdx + 9 < audioBuffer.length
+        ? audioBuffer[opusIdx + 9]
+        : 2;
+      console.log(`🎙️ Opus channel count: ${audioChannelCount}`);
+    }
+
     const config = isWebm
       ? {
           encoding: 'WEBM_OPUS',
+          audioChannelCount,
           languageCode: 'en-IN',
           alternativeLanguageCodes: ['ta-IN', 'hi-IN', 'te-IN', 'mr-IN'],
           enableAutomaticPunctuation: true,
