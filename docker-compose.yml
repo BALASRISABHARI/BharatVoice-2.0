@@ -1,0 +1,37 @@
+services:
+  backend:
+    build: ./backend
+    container_name: bharatvoice-backend
+    ports:
+      - "3000:3000"
+    env_file:
+      - path: ./.env
+        required: false
+    environment:
+      - PORT=3000
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8080,http://localhost:3000}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/service-accountKey.json
+    volumes:
+      - backend_uploads:/app/uploads
+      # Uncomment the line below ONLY when testing Live Google Cloud STT/TTS locally:
+      # - ./backend/service-accountKey.json:/app/service-accountKey.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  frontend:
+    build: ./mobile_app
+    container_name: bharatvoice-frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  backend_uploads:
