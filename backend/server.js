@@ -166,75 +166,88 @@ function detectLanguageFromText(text) {
   return 'en';
 }
 
+// ========== AUDIO FORMAT DETECTION (magic bytes) ==========
+// Reads the first 4 bytes of the file to determine the container format.
+// Returns true for WebM/Matroska (0x1A45DFA3) and any non-RIFF container.
+// Returns false only for WAV/RIFF files (0x52494646 = "RIFF").
+// This is reliable even when Flutter Web uploads blobs without a filename
+// or MIME type, which caused the previous filename/MIME check to fail.
+function isWebmByMagicBytes(filePath) {
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.alloc(4);
+  fs.readSync(fd, buf, 0, 4, 0);
+  fs.closeSync(fd);
+  const magic = buf.toString('hex');
+  console.log(`🔬 Magic bytes: ${magic}`);
+  // WAV files always start with RIFF (52 49 46 46)
+  const isWav = magic === '52494646';
+  return !isWav; // everything that is not WAV is treated as WEBM_OPUS
+}
+
 // ========== SPEECH-TO-TEXT ==========
 async function transcribeAudio(audioFilePath) {
   try {
     console.log("🎤 Transcribing audio...");
-    
-    // Check file
+
     if (!fs.existsSync(audioFilePath)) {
       throw new Error("Audio file not found");
     }
-    
+
     const stats = fs.statSync(audioFilePath);
     console.log(`📊 File size: ${stats.size} bytes`);
-    
-    if (stats.size < 1000) {
+
+    if (stats.size < 500) {
       throw new Error("Audio file too small");
     }
-    
+
+    // Detect format from file content, not from filename or MIME type
+    const isWebm = isWebmByMagicBytes(audioFilePath);
+
     const speech = await import('@google-cloud/speech');
     const client = new speech.SpeechClient();
-    
+
     const audioBytes = fs.readFileSync(audioFilePath).toString('base64');
     const audio = { content: audioBytes };
-    
-    // Try languages
-    const config = {
-      encoding: 'LINEAR16',
-      sampleRateHertz: 16000,
-      languageCode: 'en-IN',
-      alternativeLanguageCodes: ['ta-IN', 'hi-IN', 'te-IN', 'mr-IN'],
-      enableAutomaticPunctuation: true,
-    };
-    
-    console.log("📡 Sending to Google Cloud...");
+
+    // WebM/Opus (browser, 48 kHz) — omit sampleRateHertz entirely so Google
+    // reads the sample rate directly from the Opus header (always 48000 Hz).
+    // WAV/LINEAR16 (Android, 16 kHz) — must specify sampleRateHertz: 16000.
+    const config = isWebm
+      ? {
+          encoding: 'WEBM_OPUS',
+          languageCode: 'en-IN',
+          alternativeLanguageCodes: ['ta-IN', 'hi-IN', 'te-IN', 'mr-IN'],
+          enableAutomaticPunctuation: true,
+        }
+      : {
+          encoding: 'LINEAR16',
+          sampleRateHertz: 16000,
+          languageCode: 'en-IN',
+          alternativeLanguageCodes: ['ta-IN', 'hi-IN', 'te-IN', 'mr-IN'],
+          enableAutomaticPunctuation: true,
+        };
+
+    console.log(`📡 Sending to Google Cloud (${isWebm ? 'WEBM_OPUS' : 'LINEAR16'})...`);
     const [response] = await client.recognize({ audio, config });
-    
+
     if (response.results && response.results.length > 0) {
       const transcript = response.results[0].alternatives[0].transcript.trim();
       const confidence = response.results[0].alternatives[0].confidence || 0;
-      
+
       console.log(`✅ Transcription: "${transcript}" (confidence: ${confidence.toFixed(3)})`);
-      
-      // Detect language
+
       const language = detectLanguageFromText(transcript);
       console.log(`🌐 Language: ${language}`);
-      
-      return {
-        success: true,
-        transcript: transcript,
-        confidence: confidence,
-        language: language
-      };
+
+      return { success: true, transcript, confidence, language };
     } else {
       console.log("⚠️ No speech detected");
-      return {
-        success: true,
-        transcript: "",
-        confidence: 0,
-        language: 'en'
-      };
+      return { success: true, transcript: "", confidence: 0, language: 'en' };
     }
-    
+
   } catch (error) {
     console.log("❌ STT Error:", error.message);
-    return {
-      success: false,
-      error: error.message,
-      transcript: "",
-      language: 'en'
-    };
+    return { success: false, error: error.message, transcript: "", language: 'en' };
   }
 }
 
@@ -384,43 +397,53 @@ app.post("/voice", upload.single("audio"), async (req, res) => {
   console.log("\n" + "=".repeat(40));
   console.log("🎤 VOICE REQUEST");
   console.log("=".repeat(40));
-  
+
+  // Demo Mode guard — return immediately without touching Google APIs
+  if (!hasCredentials) {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(200).json({
+      mode: "demo",
+      transcript: "Voice transcription requires Google Cloud credentials in Live Mode.",
+      reply: "You are in Demo Mode. Voice transcription is unavailable. Please type your query using the text input, or tap a suggestion below to check passport, Aadhaar, ration, or pension status.",
+      audioBase64: null,
+      success: false,
+      demoMode: true,
+    });
+  }
+
   try {
     if (!req.file) {
-      return res.status(400).json({ error: "No audio file" });
+      return res.status(400).json({ error: "No audio file uploaded." });
     }
 
     const sessionId = req.headers['session-id'] || generateSessionId();
     console.log("📱 Session:", sessionId);
-    
-    // 1. Transcribe audio
+
+    // Format is detected inside transcribeAudio via magic bytes — no filename
+    // or MIME type sniffing here, which fails for Flutter Web blob uploads.
+
+    // 1. Transcribe
     const sttResult = await transcribeAudio(req.file.path);
-    
-    // Clean up file
-    fs.unlink(req.file.path, () => {});
-    
+
     if (!sttResult.success || !sttResult.transcript) {
-      const demoMsg = !hasCredentials
-        ? "Voice transcription requires Google Cloud credentials. In Demo Mode, please use text input (/query) or check status (/get-status)."
-        : "Sorry, I couldn't process the audio. Please try again.";
-      return res.json({
+      return res.status(200).json({
         success: false,
         transcript: "",
-        reply: demoMsg,
+        reply: "Sorry, I couldn't understand the audio. Please speak clearly and try again.",
+        audioBase64: null,
         hasAudio: false,
-        sessionId: sessionId,
-        demoMode: !hasCredentials
+        sessionId,
       });
     }
-    
-    // 2. Generate reply in detected language
+
+    // 2. Generate reply
     const replyResult = getMultiLanguageReply(sttResult.transcript, sttResult.language);
-    
-    // 3. Generate audio in same language
+
+    // 3. Generate TTS audio
     const ttsResult = await textToSpeech(replyResult.reply, sttResult.language);
-    
-    // 4. Return response
-    return res.json({
+
+    // 4. Respond
+    return res.status(200).json({
       success: true,
       transcript: sttResult.transcript,
       reply: replyResult.reply,
@@ -428,21 +451,24 @@ app.post("/voice", upload.single("audio"), async (req, res) => {
       intent: replyResult.intent,
       hasAudio: ttsResult.success,
       audioContent: ttsResult.success ? ttsResult.audioContent : null,
-      sessionId: sessionId,
+      audioBase64: ttsResult.success ? ttsResult.audioContent : null,
+      sessionId,
       confidence: sttResult.confidence,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
     });
-    
+
   } catch (err) {
-    // Ensure uploaded file is cleaned up even on unexpected errors
-    if (req.file) fs.unlink(req.file.path, () => {});
-    console.error("❌ Error:", err.message);
-    return res.status(500).json({ 
+    console.error("❌ /voice error:", err.message);
+    return res.status(500).json({
       success: false,
-      error: "Server error",
+      error: "Internal server error",
       transcript: "",
-      reply: "Sorry, something went wrong. Please try again."
+      reply: "Something went wrong on the server. Please try again.",
+      audioBase64: null,
     });
+  } finally {
+    // Always clean up the temp upload, even on unexpected throws
+    if (req.file) fs.unlink(req.file.path, () => {});
   }
 });
 
